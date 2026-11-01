@@ -1612,6 +1612,7 @@ function erpgulf_gt_save_to_wpml(int $ar_post_id, array $translations, string $t
     // That orphan path is what produced the 2,071 duplicate products.
     erpgulf_gt_ensure_wpml_link($ar_post_id, $new_post_id, $lang_code);
     erpgulf_gt_sync_sku($ar_post_id, $new_post_id);
+    erpgulf_gt_sync_part_of_kit($ar_post_id, $new_post_id, $lang_code);
 
     foreach ($translations as $field => $value) {
         if (in_array($field, ['title', 'content', 'excerpt'], true))
@@ -1833,6 +1834,22 @@ function erpgulf_gt_sync_woo_fields(int $from_id, int $to_id, bool $is_create = 
 // HELPER — copy branch stock repeater rows
 // ─────────────────────────────────────────────────────────────────
 
+/**
+ * Compatibility sub-field value, ready to write to the target-language twin.
+ *
+ * brand / model / variant are proper nouns and must go through the static
+ * vehicle map. Three paths below copy this repeater AR->EN without ever
+ * calling the translator, which left Arabic model names on English products
+ * (3,000+ fitment rows). years / engine_size are copied unchanged.
+ */
+function erpgulf_gt_compat_value(string $sub, $value)
+{
+    if ($value === '' || !in_array($sub, ['brand', 'model', 'variant'], true)) {
+        return $value;
+    }
+    return erpgulf_gt_vehicle_term((string) $value, get_option('erpgulf_gt_target_lang', 'English'));
+}
+
 function erpgulf_gt_copy_branch_stock(int $from_id, int $to_id): void
 {
     $branch_count = get_post_meta($from_id, 'branch_stock', true);
@@ -1910,7 +1927,7 @@ function erpgulf_gt_handle_sync_all()
             for ($i = 0; $i < $row_count; $i++) {
                 foreach (['brand', 'model', 'variant', 'years', 'engine_size'] as $sub) {
                     $key = "add_compactable_details_{$i}_{$sub}";
-                    $value = get_post_meta($ar_id, $key, true);
+                    $value = erpgulf_gt_compat_value($sub, get_post_meta($ar_id, $key, true));
                     if ($value !== '')
                         update_post_meta($en_id, $key, $value);
                     $sub_ref = get_post_meta($ar_id, '_' . $key, true);
@@ -2773,6 +2790,8 @@ function erpgulf_gt_branch_stock_sync($meta_id, $post_id, $meta_key, $meta_value
             'mark_spare_part',
             'kit_variants',
             'part_of_kit',
+            'kit_option_type',
+            'kit_option_pack_size',
             '_price',
             '_regular_price',
             '_sale_price',
@@ -2813,6 +2832,15 @@ function erpgulf_gt_branch_stock_sync($meta_id, $post_id, $meta_key, $meta_value
 
     if ($meta_key === 'kit_variants' || $meta_key === 'kit_variants_sync') {
         erpgulf_gt_copy_kit_variants($post_id, $en_post_id);
+    } elseif ($meta_key === 'part_of_kit') {
+        // part_of_kit holds a product ID. Copied raw it would point the English
+        // child at the ARABIC kit, so the kit block renders Arabic variants and
+        // never matches the current product. Map it to the English kit first.
+        $en_kit_id = (int) apply_filters('wpml_object_id', (int) $meta_value, 'product', false, $target_lang_code);
+        if ($en_kit_id) {
+            update_post_meta($en_post_id, 'part_of_kit', $en_kit_id);
+            update_post_meta($en_post_id, '_part_of_kit', 'field_part_of_kit');
+        }
     } else {
         update_post_meta($en_post_id, $meta_key, $meta_value);
     }
@@ -2990,6 +3018,29 @@ function erpgulf_gt_csv_regen_logged(): void
     }
 }
 
+/**
+ * Link an English child product to its English kit.
+ *
+ * part_of_kit was only ever written while translating the KIT, which silently
+ * skipped any child that had no English twin yet and never ran again - 852
+ * English components ended up with no link, so the kit block rendered empty.
+ * Writing it from the child's side too means whichever of the pair is
+ * translated second completes the link, and sync order stops mattering.
+ */
+function erpgulf_gt_sync_part_of_kit(int $ar_post_id, int $en_post_id, string $lang_code): void
+{
+    $ar_kit = (int) get_post_meta($ar_post_id, 'part_of_kit', true);
+    if (!$ar_kit) {
+        return;  // not a kit component
+    }
+    $en_kit = (int) apply_filters('wpml_object_id', $ar_kit, 'product', false, $lang_code);
+    if (!$en_kit) {
+        return;  // kit not translated yet - the kit's own run will set this
+    }
+    update_post_meta($en_post_id, 'part_of_kit', $en_kit);
+    update_post_meta($en_post_id, '_part_of_kit', 'field_part_of_kit');
+}
+
 function erpgulf_gt_copy_kit_variants(int $from_id, int $to_id): void
 {
     // Copy kit_variants repeater
@@ -3055,6 +3106,19 @@ function erpgulf_gt_copy_kit_variants(int $from_id, int $to_id): void
         $ref = get_post_meta($ar_child_id, '_part_of_kit', true);
         if ($ref)
             update_post_meta($en_child_id, '_part_of_kit', $ref);
+
+        // The selling gate (inc/kit-option-gate.php) reads these off the CHILD.
+        // Without them the English twin of a bundle-only part is freely
+        // sellable while the Arabic original is correctly blocked.
+        foreach (['kit_option_type', 'kit_option_pack_size'] as $gate_key) {
+            $gate_val = get_post_meta($ar_child_id, $gate_key, true);
+            if ($gate_val !== '') {
+                update_post_meta($en_child_id, $gate_key, $gate_val);
+            }
+            $gate_ref = get_post_meta($ar_child_id, '_' . $gate_key, true);
+            if ($gate_ref)
+                update_post_meta($en_child_id, '_' . $gate_key, $gate_ref);
+        }
     }
 }
 
@@ -3670,7 +3734,7 @@ function erpgulf_gt_auto_run($product_id)
             for ($i = 0; $i < (int) $compat_count; $i++) {
                 foreach (['brand', 'model', 'variant', 'years', 'engine_size'] as $sub) {
                     $k = "add_compactable_details_{$i}_{$sub}";
-                    $v = get_post_meta($product_id, $k, true);
+                    $v = erpgulf_gt_compat_value($sub, get_post_meta($product_id, $k, true));
                     if ($v !== '')
                         update_post_meta((int) $en_id, $k, $v);
                     $sr = get_post_meta($product_id, '_' . $k, true);
@@ -4089,4 +4153,41 @@ function erpgulf_gt_run_bundle_repair(): void
     if ($fixed) {
         error_log(sprintf('[ERPGulf GT] bundle repair rebuilt %d bundle(s)', $fixed));
     }
+
+    $kits = erpgulf_gt_repair_part_of_kit();
+    if ($kits) {
+        error_log(sprintf('[ERPGulf GT] bundle repair linked %d kit component(s)', $kits));
+    }
+}
+
+/**
+ * Catch any English kit component whose part_of_kit was never written, and
+ * derive it from the Arabic pair. Safety net for the ordering race above.
+ */
+function erpgulf_gt_repair_part_of_kit(): int
+{
+    global $wpdb;
+    $src = erpgulf_gt_lang_name_to_code(get_option('erpgulf_gt_source_lang', 'Arabic'));
+    $tgt = erpgulf_gt_lang_name_to_code(get_option('erpgulf_gt_target_lang', 'English'));
+
+    $rows = $wpdb->get_results($wpdb->prepare(
+        "SELECT i_en.element_id AS en_child, kit_en.element_id AS en_kit
+         FROM {$wpdb->postmeta} pm
+         JOIN {$wpdb->prefix}icl_translations i_ar   ON i_ar.element_id = pm.post_id AND i_ar.element_type='post_product' AND i_ar.language_code=%s
+         JOIN {$wpdb->prefix}icl_translations i_en   ON i_en.trid = i_ar.trid AND i_en.language_code=%s
+         JOIN {$wpdb->prefix}icl_translations kit_ar ON kit_ar.element_id = CAST(pm.meta_value AS UNSIGNED) AND kit_ar.element_type='post_product' AND kit_ar.language_code=%s
+         JOIN {$wpdb->prefix}icl_translations kit_en ON kit_en.trid = kit_ar.trid AND kit_en.language_code=%s
+         LEFT JOIN {$wpdb->postmeta} ex ON ex.post_id = i_en.element_id AND ex.meta_key='part_of_kit'
+         WHERE pm.meta_key='part_of_kit' AND ex.meta_id IS NULL AND pm.meta_value REGEXP '^[0-9]+\$'
+         LIMIT 500",
+        $src, $tgt, $src, $tgt
+    ));
+
+    $fixed = 0;
+    foreach ((array) $rows as $r) {
+        update_post_meta((int) $r->en_child, 'part_of_kit', (int) $r->en_kit);
+        update_post_meta((int) $r->en_child, '_part_of_kit', 'field_part_of_kit');
+        $fixed++;
+    }
+    return $fixed;
 }
