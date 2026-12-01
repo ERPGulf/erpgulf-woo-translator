@@ -52,6 +52,7 @@ require_once plugin_dir_path(__FILE__) . 'erpgulf-gt-pages.php';
 require_once plugin_dir_path(__FILE__) . 'erpgulf-gt-rest.php';
 require_once plugin_dir_path(__FILE__) . 'erpgulf-gt-translation.php';
 require_once plugin_dir_path(__FILE__) . 'vehicle-terms.php';
+require_once plugin_dir_path(__FILE__) . 'erpgulf-gt-api-language.php';
 
 // ─────────────────────────────────────────────────────────────────
 // PROVIDER REGISTRY
@@ -1501,6 +1502,12 @@ function erpgulf_gt_save_to_wpml(int $ar_post_id, array $translations, string $t
     $lang_code = erpgulf_gt_lang_name_to_code($target_lang);
     $en_post_id = apply_filters('wpml_object_id', $ar_post_id, 'product', false, $lang_code);
 
+    // Never "translate" a product that is already in the target language (covers manual and bulk runs too)
+    $own_lang = apply_filters('wpml_element_language_code', null, ['element_id' => $ar_post_id, 'element_type' => 'post_product']);
+    if ($own_lang === $lang_code) {
+        return new WP_Error('already_target_lang', 'Product is already in the target language.');
+    }
+
     // Verify the post actually exists — WPML may still reference a deleted post
     if ($en_post_id && in_array(get_post_status($en_post_id), [false, 'trash', 'auto-draft'], true)) {
         $en_post_id = null;
@@ -1583,13 +1590,14 @@ function erpgulf_gt_save_to_wpml(int $ar_post_id, array $translations, string $t
              WHERE trid = %d 
              AND language_code = %s 
              AND element_type = 'post_product'
-             AND (element_id = 0 OR element_id IS NULL OR element_id = '')",
+             AND (element_id = 0 OR element_id IS NULL OR element_id = '' OR element_id NOT IN (SELECT ID FROM {$wpdb->posts} WHERE post_status NOT IN ('trash','auto-draft')))",
             $trid, $lang_code
         ));
     }
 
     do_action('wpml_switch_language', $lang_code);
 
+    $GLOBALS['erpgulf_gt_creating_twin'] = true;  // twins we create must never be queued for translation
     $new_post_id = wp_insert_post([
         'post_type' => 'product',
         'post_status' => $ar_post->post_status,
@@ -1602,6 +1610,7 @@ function erpgulf_gt_save_to_wpml(int $ar_post_id, array $translations, string $t
 
     do_action('wpml_switch_language', ICL_LANGUAGE_CODE);
 
+    unset($GLOBALS['erpgulf_gt_creating_twin']);
     if (is_wp_error($new_post_id))
         return $new_post_id;
 
@@ -1814,6 +1823,7 @@ function erpgulf_gt_sync_woo_fields(int $from_id, int $to_id, bool $is_create = 
         }
     }
 
+    erpgulf_gt_sync_stock_flag($to_id, (string) get_post_meta($to_id, '_stock_status', true));
     erpgulf_gt_copy_branch_stock($from_id, $to_id);
     erpgulf_gt_copy_kit_variants($from_id, $to_id);
     erpgulf_gt_copy_woosb_ids($from_id, $to_id);
@@ -2782,6 +2792,34 @@ add_action('admin_notices', function () {
 // AUTO-SYNC — Branch stock changes on Arabic → copy to English
 // ─────────────────────────────────────────────────────────────────
 
+/**
+ * Copying _stock_status as plain meta leaves WooCommerce's "outofstock"
+ * visibility flag and its lookup table on the old value, so listings and
+ * counts disagree with the product. Bring both in step with the status.
+ */
+function erpgulf_gt_sync_stock_flag(int $product_id, string $status): void
+{
+    if ($product_id <= 0 || $status === '') {
+        return;
+    }
+    if ($status === 'outofstock') {
+        wp_set_post_terms($product_id, array('outofstock'), 'product_visibility', true);
+    } else {
+        wp_remove_object_terms($product_id, 'outofstock', 'product_visibility');
+    }
+    global $wpdb;
+    $wpdb->update(
+        $wpdb->prefix . 'wc_product_meta_lookup',
+        array('stock_status' => $status),
+        array('product_id' => $product_id),
+        array('%s'),
+        array('%d')
+    );
+    if (function_exists('wc_delete_product_transients')) {
+        wc_delete_product_transients($product_id);
+    }
+}
+
 function erpgulf_gt_branch_stock_sync($meta_id, $post_id, $meta_key, $meta_value): void
 {
     $watch = (
@@ -2843,6 +2881,9 @@ function erpgulf_gt_branch_stock_sync($meta_id, $post_id, $meta_key, $meta_value
         }
     } else {
         update_post_meta($en_post_id, $meta_key, $meta_value);
+        if ($meta_key === '_stock_status') {
+            erpgulf_gt_sync_stock_flag((int) $en_post_id, (string) $meta_value);
+        }
     }
 }
 
@@ -3227,6 +3268,11 @@ function erpgulf_gt_handle_rebuild_fitments()
     }
 
     // has_arabic is a STORED GENERATED column — never inserted; it fills itself.
+    // Load the preferred spellings BEFORE the table is emptied (they are learned from it).
+    erpgulf_gt_fitment_canonical('brand', '-');
+    erpgulf_gt_fitment_canonical('model', '-');
+    $seen = [];
+
     $wpdb->query("TRUNCATE TABLE {$table}");
 
     $inserted = 0;
@@ -3260,6 +3306,10 @@ function erpgulf_gt_handle_rebuild_fitments()
         for ($i = 0; $i < $count; $i++) {
             $brand = trim((string) get_post_meta($pid, "add_compactable_details_{$i}_brand", true));
             $model = trim((string) get_post_meta($pid, "add_compactable_details_{$i}_model", true));
+            $brand = erpgulf_gt_fitment_canonical('brand', $brand);
+            $model = erpgulf_gt_fitment_canonical('model', $model);
+            $brand = erpgulf_gt_fitment_alias('brand', $brand);
+            $model = erpgulf_gt_fitment_alias('model', $model);
             $variant = trim((string) get_post_meta($pid, "add_compactable_details_{$i}_variant", true));
             $years = (string) get_post_meta($pid, "add_compactable_details_{$i}_years", true);
 
@@ -3271,6 +3321,10 @@ function erpgulf_gt_handle_rebuild_fitments()
                 $year_list = ['0'];  // adv_year is NOT NULL
 
             foreach ($year_list as $yr) {
+                $dk = $pid . '|' . $brand . '|' . $model . '|' . $variant . '|' . (int) $yr;
+                if (isset($seen[$dk]))
+                    continue;  // same vehicle listed twice on this product
+                $seen[$dk] = true;
                 $batch[] = [(int) $pid, $brand, $model, $variant, (int) $yr];
                 if (count($batch) >= 500)
                     $flush();
@@ -3505,6 +3559,8 @@ function erpgulf_gt_auto_on_save($product_id)
         return;
     $seen[$product_id] = true;
 
+    if (!empty($GLOBALS['erpgulf_gt_creating_twin']))
+        return;
     if (!apply_filters('erpgulf_gt_auto_enable', (bool) get_option('erpgulf_gt_auto_enable', 1)))
         return;
     if (!defined('ICL_LANGUAGE_CODE'))
@@ -3542,6 +3598,15 @@ function erpgulf_gt_auto_run($product_id)
 
     @set_time_limit(0);
     $old_er = error_reporting(0);
+
+    // Translate source-language products only. An English twin can be queued before
+    // WPML stamps its language; re-translating it creates a new English copy every cycle.
+    $src_code = erpgulf_gt_lang_name_to_code(get_option('erpgulf_gt_source_lang', 'Arabic'));
+    $own_lang = apply_filters('wpml_element_language_code', null, ['element_id' => $product_id, 'element_type' => 'post_product']);
+    if ($own_lang && $own_lang !== $src_code) {
+        error_reporting($old_er);
+        return;
+    }
 
     $source_lang = get_option('erpgulf_gt_source_lang', 'Arabic');
     $target_lang = get_option('erpgulf_gt_target_lang', 'English');
@@ -3597,6 +3662,18 @@ function erpgulf_gt_auto_run($product_id)
 
     $text_changed = (!$en_live) || ($text_hash !== $last_text);
     $compat_changed = ($compat_hash !== $last_compat);
+
+    // Kit structure always mirrors to the English twin (type + kit items), even when no
+    // text changed: ERP can turn a "simple" kit into a bundle or change its parts later.
+    if ($en_live) {
+        $ar_type = wp_get_post_terms($product_id, 'product_type', ['fields' => 'slugs']);
+        $en_type = wp_get_post_terms((int) $en_id, 'product_type', ['fields' => 'slugs']);
+        if (!is_wp_error($ar_type) && $ar_type && $ar_type !== $en_type) {
+            wp_set_object_terms((int) $en_id, $ar_type, 'product_type');
+            wc_delete_product_transients((int) $en_id);
+        }
+        erpgulf_gt_copy_woosb_ids($product_id, (int) $en_id);
+    }
 
     // Stock/price-only update (nothing translatable or fitment-related changed) -> skip, log the real reason.
     if (!$text_changed && !$compat_changed) {
@@ -3776,6 +3853,66 @@ function erpgulf_gt_auto_retry($product_id)
     }
 }
 
+/**
+ * One spelling per vehicle brand / model in the fitment index (garage + filter dropdowns).
+ * ERP items use different spellings for the same vehicle; without this, every re-index or
+ * sync brings the duplicate back. Add new pairs here: 'other spelling' => 'spelling to keep'.
+ */
+function erpgulf_gt_fitment_alias(string $kind, string $value): string
+{
+    static $map = [
+        'brand' => [
+            'جي ام سي' => 'جي إم سي',
+        ],
+        'model' => [
+            'H1' => 'H-1',
+            'امجراند' => 'إمجراند',
+        ],
+    ];
+    return $map[$kind][$value] ?? $value;
+}
+
+/**
+ * One spelling per vehicle brand / model in the fitment index (garage + filter dropdowns).
+ * Nothing is hard-coded: spellings that differ only in hamza (أ إ آ ا), ة/ه, ى/ي, spaces,
+ * dashes or upper/lower case count as the same vehicle, and the spelling most products
+ * already use is kept. A brand-new vehicle keeps its own spelling.
+ */
+function erpgulf_gt_fitment_norm(string $s): string
+{
+    $s = str_replace(['أ', 'إ', 'آ', 'ٱ'], 'ا', $s);
+    $s = str_replace(['ة', 'ى'], ['ه', 'ي'], $s);
+    return mb_strtolower(preg_replace('/[\s\-_.]+/u', '', $s));
+}
+
+function erpgulf_gt_fitment_canonical(string $kind, string $value): string
+{
+    static $maps = [];
+    $value = trim($value);
+    if ($value === '' || !in_array($kind, ['brand', 'model'], true)) {
+        return $value;
+    }
+    if (!isset($maps[$kind])) {
+        $maps[$kind] = get_transient("erpgulf_gt_fit_canon_$kind");
+        if (!is_array($maps[$kind])) {
+            global $wpdb;
+            $col = $kind === 'brand' ? 'adv_brand' : 'adv_model';
+            $best = [];
+            foreach ((array) $wpdb->get_results("SELECT $col v, COUNT(DISTINCT product_id) n FROM {$wpdb->prefix}adv_product_fitments GROUP BY $col") as $r) {
+                $k = erpgulf_gt_fitment_norm((string) $r->v);
+                if (!isset($best[$k]) || (int) $r->n > $best[$k][1]) {
+                    $best[$k] = [(string) $r->v, (int) $r->n];
+                }
+            }
+            $maps[$kind] = array_map(function ($b) {
+                return $b[0];
+            }, $best);
+            set_transient("erpgulf_gt_fit_canon_$kind", $maps[$kind], DAY_IN_SECONDS);
+        }
+    }
+    return $maps[$kind][erpgulf_gt_fitment_norm($value)] ?? $value;
+}
+
 function erpgulf_gt_fitment_reindex_product($product_id)
 {
     global $wpdb;
@@ -3801,6 +3938,10 @@ function erpgulf_gt_fitment_reindex_product($product_id)
         $brand = trim((string) get_post_meta($product_id, "add_compactable_details_{$i}_brand", true));
         $model = trim((string) get_post_meta($product_id, "add_compactable_details_{$i}_model", true));
         $variant = trim((string) get_post_meta($product_id, "add_compactable_details_{$i}_variant", true));
+        $brand = erpgulf_gt_fitment_canonical('brand', $brand);
+        $model = erpgulf_gt_fitment_canonical('model', $model);
+        $brand = erpgulf_gt_fitment_alias('brand', $brand);
+        $model = erpgulf_gt_fitment_alias('model', $model);
         $years = (string) get_post_meta($product_id, "add_compactable_details_{$i}_years", true);
         if ($brand === '' && $model === '')
             continue;
@@ -3813,6 +3954,8 @@ function erpgulf_gt_fitment_reindex_product($product_id)
     if (!$rows)
         return;
 
+    // Same vehicle listed in more than one compatibility row -> insert it once
+    $rows = array_values(array_unique($rows, SORT_REGULAR));
     $ph = [];
     $vals = [];
     foreach ($rows as $r) {
@@ -3918,7 +4061,7 @@ function erpgulf_gt_ensure_wpml_link(int $ar_id, int $en_id, string $lang_code):
     // clear any stale empty-element row on this trid/lang, then insert
     $wpdb->query($wpdb->prepare(
         "DELETE FROM {$icl} WHERE trid = %d AND language_code = %s AND element_type = 'post_product'
-         AND (element_id = 0 OR element_id IS NULL OR element_id = '')",
+         AND (element_id = 0 OR element_id IS NULL OR element_id = '' OR element_id NOT IN (SELECT ID FROM {$wpdb->posts} WHERE post_status NOT IN ('trash','auto-draft')))",
         $trid, $lang_code
     ));
     $wpdb->insert($icl, [
@@ -4135,7 +4278,17 @@ function erpgulf_gt_run_bundle_repair(): void
         $bad = false;
         foreach ($ids as $i) {
             $c = isset($i['id']) ? (int) $i['id'] : 0;
-            if ($c && !get_post($c)) {
+            if (!$c) {
+                continue;
+            }
+            if (!get_post($c)) {
+                $bad = true;  // pad deleted
+                break;
+            }
+            // Pad in the wrong language (e.g. the Arabic pad inside an English kit)
+            // while its English twin exists -> rebuild the list from the Arabic kit.
+            $twin = (int) apply_filters('wpml_object_id', $c, 'product', false, $tgt);
+            if ($twin && $twin !== $c) {
                 $bad = true;
                 break;
             }

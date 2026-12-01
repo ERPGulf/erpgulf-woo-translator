@@ -532,6 +532,15 @@ function erpgulf_gt_tr_run_worker($args = [])
     @ini_set('memory_limit', '512M');
     $old_er = error_reporting(0);
 
+    // Translate source-language products only. An English twin can be queued before
+    // WPML stamps its language; re-translating it creates a new English copy every cycle.
+    $src_code = erpgulf_gt_lang_name_to_code(get_option('erpgulf_gt_source_lang', 'Arabic'));
+    $own_lang = apply_filters('wpml_element_language_code', null, ['element_id' => $product_id, 'element_type' => 'post_product']);
+    if ($own_lang && $own_lang !== $src_code) {
+        error_reporting($old_er);
+        return;
+    }
+
     $args = is_array($args) ? $args : [];
     $ids = isset($args['ids']) && is_array($args['ids']) ? $args['ids'] : [];
     $total = count($ids);
